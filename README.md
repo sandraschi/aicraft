@@ -27,7 +27,7 @@ Installs the Windows app and the CLI (Start Menu shortcut, CLI on the user PATH)
 |---|---|---|
 | `crates/craft-ai-core` | Implemented | Shared Rust AI client (`ProviderKind`, `CraftAiConfig`, Ollama/LM Studio/OpenAI/Anthropic/DeepSeek/Meta/OpenRouter provider table, DeepSeek completion/OCR/ASR/research parsers, 12 unit tests). Also used by `codercraft`, `travelcraft`, `writercraft`. |
 | `crates/aicraft-core` | Implemented | Model router (`router.rs` with DeepSeek off-peak pricing test), prompt depot (`prompts.rs`), swarm inspector (`swarm.rs`), and token telemetry (`telemetry.rs`). |
-| `crates/aicraft-mcp` | Implemented | CLI (`status`, `models`, `telemetry`, `eval`, `--smoke`) and MCP 2024-11-05 stdio server (`aicraft_route_completion`, `aicraft_get_telemetry`, `aicraft_inventory_models`, `aicraft_eval_prompt`). |
+| `crates/aicraft-mcp` | Implemented | CLI (`status`, `models`, `telemetry`, `eval`, `--smoke`) and MCP 2026-07-28 stdio server (`aicraft_route_completion`, `aicraft_get_telemetry`, `aicraft_inventory_models`, `aicraft_eval_prompt`). |
 | `crates/aicraft-app` | Implemented | Native Rust + egui 0.37 desktop studio with `--smoke` parity. |
 | Automated CI / GitHub Actions | Planned | Pending Phase 4 L-F fleet CI rollout. |
 

@@ -60,7 +60,7 @@ impl PromptDepot {
                 id: "mcp-tool-designer".to_string(),
                 name: "FastMCP Compound Tool Synthesizer".to_string(),
                 version: "1.0.0".to_string(),
-                system_instruction: "Synthesize high-level intent-based FastMCP tool definitions adhering to MCP 2024-11-05 standard.".to_string(),
+                system_instruction: "Synthesize high-level intent-based FastMCP tool definitions adhering to MCP 2026-07-28 standard.".to_string(),
                 user_template: "Design compound tools for capability: {CAPABILITY}".to_string(),
             },
         ]
@@ -77,8 +77,14 @@ impl PromptDepot {
             let mut missing = Vec::new();
 
             for kw in &fixture.required_keywords {
-                if !prompt.system_instruction.to_lowercase().contains(&kw.to_lowercase())
-                    && !prompt.user_template.to_lowercase().contains(&kw.to_lowercase())
+                if !prompt
+                    .system_instruction
+                    .to_lowercase()
+                    .contains(&kw.to_lowercase())
+                    && !prompt
+                        .user_template
+                        .to_lowercase()
+                        .contains(&kw.to_lowercase())
                 {
                     passed = false;
                     missing.push(kw.clone());
