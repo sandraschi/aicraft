@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/craft-ai-core",
+    "crates/craft-ai-ui",
     "crates/aicraft-core",
     "crates/aicraft-mcp",
     "crates/aicraft-app",
