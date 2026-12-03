@@ -352,7 +352,11 @@ impl LlmSettingsPanel {
         };
         for (slot, kind, field) in [
             ("openai", ProviderKind::OpenAi, &mut self.key_openai),
-            ("anthropic", ProviderKind::Anthropic, &mut self.key_anthropic),
+            (
+                "anthropic",
+                ProviderKind::Anthropic,
+                &mut self.key_anthropic,
+            ),
             ("deepseek", ProviderKind::DeepSeek, &mut self.key_deepseek),
             ("meta", ProviderKind::Meta, &mut self.key_meta),
             (
@@ -531,11 +535,20 @@ mod tests {
         assert!(store_api_key(&mut cfg, "lmstudio", "abc").is_err());
         assert!(store_api_key(&mut cfg, "unknown", "abc").is_err());
 
-        assert_eq!(store_api_key(&mut cfg, "openai", "sk-1").ok().as_deref(), Some("openai"));
+        assert_eq!(
+            store_api_key(&mut cfg, "openai", "sk-1").ok().as_deref(),
+            Some("openai")
+        );
         assert_eq!(cfg.openai_api_key, "sk-1");
-        assert_eq!(store_api_key(&mut cfg, "anthropic", "ak-1").ok().as_deref(), Some("anthropic"));
+        assert_eq!(
+            store_api_key(&mut cfg, "anthropic", "ak-1").ok().as_deref(),
+            Some("anthropic")
+        );
         assert_eq!(cfg.anthropic_api_key, "ak-1");
-        assert_eq!(store_api_key(&mut cfg, "custom", "ck-1").ok().as_deref(), Some("custom"));
+        assert_eq!(
+            store_api_key(&mut cfg, "custom", "ck-1").ok().as_deref(),
+            Some("custom")
+        );
         assert_eq!(cfg.custom_api_key, "ck-1");
     }
 
@@ -597,7 +610,10 @@ mod tests {
             .as_deref(),
             Some("Hello")
         );
-        assert!(parse_completion_response(ProviderKind::Ollama, r#"{"message":{"content":""}}"#).is_err());
+        assert!(
+            parse_completion_response(ProviderKind::Ollama, r#"{"message":{"content":""}}"#)
+                .is_err()
+        );
         assert!(parse_completion_response(ProviderKind::OpenAi, "not json").is_err());
     }
 }
