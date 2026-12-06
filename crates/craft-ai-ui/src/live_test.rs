@@ -22,8 +22,7 @@ struct TempFileGuard {
 impl TempFileGuard {
     fn write_temp(prefix: &str, bytes: &[u8]) -> Result<Self, String> {
         let base = std::env::temp_dir().join("craft-ai-ui-tmp");
-        std::fs::create_dir_all(&base)
-            .map_err(|e| format!("failed to create temp dir: {e}"))?;
+        std::fs::create_dir_all(&base).map_err(|e| format!("failed to create temp dir: {e}"))?;
         let pid = std::process::id();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -31,8 +30,7 @@ impl TempFileGuard {
             .unwrap_or(0);
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("{prefix}-{pid}-{nanos}-{seq}.tmp"));
-        std::fs::write(&path, bytes)
-            .map_err(|e| format!("failed to write temp file: {e}"))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("failed to write temp file: {e}"))?;
         Ok(Self { path })
     }
 }
@@ -49,8 +47,8 @@ pub fn store_api_key(
     provider: &str,
     api_key: &str,
 ) -> Result<String, String> {
-    let kind = resolve_provider(provider)
-        .ok_or_else(|| format!("unknown provider '{provider}'"))?;
+    let kind =
+        resolve_provider(provider).ok_or_else(|| format!("unknown provider '{provider}'"))?;
     match kind {
         ProviderKind::Ollama | ProviderKind::LMStudio => {
             Err(format!("{} needs no API key", provider_id(kind)))
@@ -94,15 +92,10 @@ pub fn completion_endpoint(
     };
     let trimmed = base.trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err(format!(
-            "no endpoint configured for {}",
-            provider_id(kind)
-        ));
+        return Err(format!("no endpoint configured for {}", provider_id(kind)));
     }
 
-    let key = config
-        .get_api_key(kind)
-        .filter(|k| !k.trim().is_empty());
+    let key = config.get_api_key(kind).filter(|k| !k.trim().is_empty());
     if provider_needs_key(kind) && key.is_none() {
         return Err(format!(
             "no API key configured for {} -- set one in LLM Settings",
