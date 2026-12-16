@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
+pub mod chat;
 pub mod deepseek;
 pub mod providers;
 pub use providers::{
