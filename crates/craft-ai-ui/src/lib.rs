@@ -8,7 +8,10 @@
 //!   polled non-blockingly every frame so the UI never freezes.
 //! - High-contrast palette for both light and dark modes.
 
+pub mod chat_panel;
 pub mod live_test;
+
+pub use chat_panel::{ChatHost, ChatPanel, Entry as ChatEntry, PromptPart};
 
 pub use craft_ai_core;
 pub use live_test::{complete_live, store_api_key};
