@@ -217,6 +217,9 @@ pub fn assemble_prompt(host: &mut dyn ChatHost, extra: &str, tools_on: bool) -> 
     parts
 }
 
+/// Result channel, the call, and how it was approved ("auto", "allowed").
+type RunningTool = (Receiver<Result<Value, String>>, ToolCall, &'static str);
+
 pub struct ChatPanel {
     pub open: bool,
     /// The provider pill or an error's Settings button was clicked; the host
@@ -233,7 +236,7 @@ pub struct ChatPanel {
     specs: Vec<ToolSpec>,
     worker: Option<(Receiver<Result<ChatOutcome, String>>, Cancel)>,
     /// A tool running on a worker thread, see [`ChatHost::tool_job`].
-    running: Option<(Receiver<Result<Value, String>>, ToolCall, &'static str)>,
+    running: Option<RunningTool>,
     queue: Vec<ToolCall>,
     confirm: Option<ToolCall>,
     rounds: u8,
