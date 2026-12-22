@@ -37,7 +37,27 @@ pub trait ChatHost {
     }
     /// Run one tool. `actor` is `chat:<provider>/<model>` for the history.
     fn call_tool(&mut self, name: &str, args: &Value, actor: &str) -> Result<Value, String>;
+    /// May this one call run without asking? Default: the tool's own flag.
+    /// A tool with several actions ("list" reads, "generate" spends) decides
+    /// from the arguments; when in doubt return false.
+    fn call_is_read_only(&self, spec: &ToolSpec, _args: &Value) -> bool {
+        spec.read_only
+    }
+    /// What the confirm card says about this call, e.g. that it costs money.
+    /// Default: the generic "This tool changes data".
+    fn confirm_note(&self, _name: &str, _args: &Value) -> Option<String> {
+        None
+    }
+    /// The same work as [`ChatHost::call_tool`] as a job for a worker thread,
+    /// so a slow tool does not freeze the window. Default `None`: the call runs
+    /// through `call_tool` on the UI thread.
+    fn tool_job(&mut self, _name: &str, _args: &Value, _actor: &str) -> Option<ToolJob> {
+        None
+    }
 }
+
+/// A tool call that may leave the UI thread, see [`ChatHost::tool_job`].
+pub type ToolJob = Box<dyn FnOnce() -> Result<Value, String> + Send>;
 
 pub type Transport = Arc<
     dyn Fn(&CraftAiConfig, &ChatRequest, &Cancel) -> Result<ChatOutcome, AiError> + Send + Sync,
@@ -98,6 +118,24 @@ fn cap(text: String, max: usize) -> (String, bool) {
     (format!("{}\n[... truncated ...]", &text[..end]), true)
 }
 
+/// First sentence of a tool description, at most 200 bytes. The catalogue is
+/// "name + one line" (standard section 3.2); the full text and the schema go
+/// through the provider's tool field.
+fn one_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    let line = line.find(". ").and_then(|i| line.get(..=i)).unwrap_or(line);
+    let mut end = line.len().min(200);
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let short = line.get(..end).unwrap_or("");
+    if end < line.len() {
+        format!("{short}...")
+    } else {
+        short.to_string()
+    }
+}
+
 /// Assemble the preprompt in the standard's order, each part capped.
 pub fn assemble_prompt(host: &mut dyn ChatHost, extra: &str, tools_on: bool) -> Vec<PromptPart> {
     let today = chrono::Local::now().format("%Y-%m-%d");
@@ -138,7 +176,7 @@ pub fn assemble_prompt(host: &mut dyn ChatHost, extra: &str, tools_on: bool) -> 
                     "- {}{}: {}",
                     t.name,
                     if t.read_only { "" } else { " (changes data)" },
-                    t.description
+                    one_line(&t.description)
                 )
             })
             .collect::<Vec<_>>()
@@ -194,6 +232,8 @@ pub struct ChatPanel {
     prompt: Vec<PromptPart>,
     specs: Vec<ToolSpec>,
     worker: Option<(Receiver<Result<ChatOutcome, String>>, Cancel)>,
+    /// A tool running on a worker thread, see [`ChatHost::tool_job`].
+    running: Option<(Receiver<Result<Value, String>>, ToolCall, &'static str)>,
     queue: Vec<ToolCall>,
     confirm: Option<ToolCall>,
     rounds: u8,
@@ -232,6 +272,7 @@ impl ChatPanel {
             prompt: Vec::new(),
             specs: Vec::new(),
             worker: None,
+            running: None,
             queue: Vec::new(),
             confirm: None,
             rounds: 0,
@@ -255,7 +296,12 @@ impl ChatPanel {
     }
 
     pub fn busy(&self) -> bool {
-        self.worker.is_some()
+        self.worker.is_some() || self.running.is_some()
+    }
+
+    /// Name of the tool running on a worker thread, if any.
+    pub fn running_tool(&self) -> Option<&str> {
+        self.running.as_ref().map(|(_, c, _)| c.name.as_str())
     }
 
     pub fn awaiting_confirm(&self) -> Option<&ToolCall> {
@@ -382,6 +428,16 @@ impl ChatPanel {
 
     /// Pick up a finished model call. Call every frame (the dock does).
     pub fn poll(&mut self, host: &mut dyn ChatHost) {
+        if let Some((rx, _, _)) = &self.running {
+            match rx.try_recv() {
+                Ok(r) => self.tool_done(host, r),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.tool_done(host, Err("the tool stopped without a result".into()));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
         let Some((rx, _)) = &self.worker else {
             return;
         };
@@ -394,7 +450,17 @@ impl ChatPanel {
 
     /// Wait for the running call (tests and headless use).
     pub fn wait(&mut self, host: &mut dyn ChatHost) {
-        while let Some((rx, _)) = &self.worker {
+        loop {
+            if let Some((rx, _, _)) = &self.running {
+                let r = rx
+                    .recv()
+                    .unwrap_or_else(|_| Err("the tool stopped without a result".into()));
+                self.tool_done(host, r);
+                continue;
+            }
+            let Some((rx, _)) = &self.worker else {
+                break;
+            };
             match rx.recv_timeout(std::time::Duration::from_secs(30)) {
                 Ok(r) => {
                     self.worker = None;
@@ -450,11 +516,11 @@ impl ChatPanel {
                         "refused",
                     );
                 }
-                Some(s) if s.read_only => {
+                Some(s) if host.call_is_read_only(&s, &call.arguments) => {
                     self.queue.remove(0);
-                    let actor = self.actor();
-                    let r = host.call_tool(&call.name, &call.arguments, &actor);
-                    self.finish_call(host, &call, r, "auto");
+                    if self.run_call(host, call, "auto") {
+                        return;
+                    }
                 }
                 Some(_) => {
                     self.confirm = Some(call);
@@ -464,6 +530,30 @@ impl ChatPanel {
         }
         self.rounds += 1;
         self.spawn(self.rounds >= MAX_ROUNDS);
+    }
+
+    /// Run one approved call. True when it went to a worker thread; the queue
+    /// then continues from [`ChatPanel::poll`].
+    fn run_call(&mut self, host: &mut dyn ChatHost, call: ToolCall, how: &'static str) -> bool {
+        let actor = self.actor();
+        if let Some(job) = host.tool_job(&call.name, &call.arguments, &actor) {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(job());
+            });
+            self.running = Some((rx, call, how));
+            return true;
+        }
+        let r = host.call_tool(&call.name, &call.arguments, &actor);
+        self.finish_call(host, &call, r, how);
+        false
+    }
+
+    fn tool_done(&mut self, host: &mut dyn ChatHost, r: Result<Value, String>) {
+        if let Some((_, call, how)) = self.running.take() {
+            self.finish_call(host, &call, r, how);
+            self.run_queue(host);
+        }
     }
 
     fn finish_call(
@@ -494,10 +584,9 @@ impl ChatPanel {
     pub fn allow(&mut self, host: &mut dyn ChatHost) {
         if let Some(call) = self.confirm.take() {
             self.queue.retain(|c| c.id != call.id);
-            let actor = self.actor();
-            let r = host.call_tool(&call.name, &call.arguments, &actor);
-            self.finish_call(host, &call, r, "allowed");
-            self.run_queue(host);
+            if !self.run_call(host, call, "allowed") {
+                self.run_queue(host);
+            }
         }
     }
 
@@ -515,15 +604,40 @@ impl ChatPanel {
         }
     }
 
-    /// Esc / Cancel: stop the running call (kills curl), drop pending tools.
+    /// Esc / Cancel: stop the running call (kills curl), drop pending tools. A
+    /// tool already running on a worker thread cannot be stopped; the chat stops
+    /// waiting for it and says so.
     pub fn cancel(&mut self) {
         if let Some((_, c)) = self.worker.take() {
             c.cancel();
             self.entries
                 .push(Entry::Info(self.t("Abgebrochen.", "Cancelled.").into()));
         }
-        self.queue.clear();
+        // Every call the model made needs a result in the history: the OpenAI and
+        // Anthropic APIs refuse the next message when one is missing.
+        if let Some((_, call, _)) = self.running.take() {
+            self.entries.push(Entry::Info(format!(
+                "{} {}",
+                call.name,
+                self.t(
+                    "läuft im Hintergrund zu Ende; das Ergebnis wird nicht mehr verwendet.",
+                    "keeps running in the background; its result is no longer used."
+                )
+            )));
+            self.history.push(ChatMessage::tool_result(
+                &call,
+                json!({ "error": "the user stopped waiting; the tool may still finish" })
+                    .to_string(),
+            ));
+        }
+        // The call on the confirm card is still at the head of the queue.
         self.confirm = None;
+        for call in std::mem::take(&mut self.queue) {
+            self.history.push(ChatMessage::tool_result(
+                &call,
+                json!({ "error": "cancelled by the user, not run" }).to_string(),
+            ));
+        }
     }
 
     pub fn clear(&mut self) {
@@ -709,7 +823,11 @@ impl ChatPanel {
                 if self.busy() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(egui::RichText::new(self.t("denkt nach... (Esc bricht ab)", "thinking... (Esc cancels)")).color(weak));
+                        let text = match self.running_tool() {
+                            Some(tool) => format!("{tool}: {}", self.t("läuft... (Esc wartet nicht länger)", "running... (Esc stops waiting)")),
+                            None => self.t("denkt nach... (Esc bricht ab)", "thinking... (Esc cancels)").to_string(),
+                        };
+                        ui.label(egui::RichText::new(text).color(weak));
                     });
                 }
             });
@@ -729,12 +847,15 @@ impl ChatPanel {
                         .color(warn),
                 );
                 ui.label(egui::RichText::new(call.arguments.to_string()).monospace());
-                ui.label(
-                    egui::RichText::new(
-                        self.t("Dieses Werkzeug ändert Daten.", "This tool changes data."),
-                    )
-                    .color(weak),
-                );
+                match host.confirm_note(&call.name, &call.arguments) {
+                    Some(note) => ui.label(egui::RichText::new(note).strong().color(warn)),
+                    None => ui.label(
+                        egui::RichText::new(
+                            self.t("Dieses Werkzeug ändert Daten.", "This tool changes data."),
+                        )
+                        .color(weak),
+                    ),
+                };
                 ui.horizontal(|ui| {
                     if ui.button(self.t("Einmal erlauben", "Allow once")).clicked() {
                         self.allow(host);
@@ -1025,6 +1146,119 @@ mod tests {
             .entries()
             .iter()
             .any(|e| matches!(e, Entry::Tool { how: "denied", .. })));
+    }
+
+    /// One tool with a reading and a writing action, run on a worker thread.
+    struct ActionHost;
+
+    impl ChatHost for ActionHost {
+        fn app_name(&self) -> String {
+            "SplatCraft".into()
+        }
+        fn app_id(&self) -> String {
+            "splatcraft-test".into()
+        }
+        fn tools(&self) -> Vec<ToolSpec> {
+            vec![ToolSpec {
+                name: "worlds".into(),
+                description: "Worlds. A second sentence with details.".into(),
+                input_schema: json!({"type": "object"}),
+                read_only: false,
+            }]
+        }
+        fn status(&mut self) -> Value {
+            json!({})
+        }
+        fn call_tool(&mut self, _: &str, _: &Value, _: &str) -> Result<Value, String> {
+            Err("must run as a job".into())
+        }
+        fn call_is_read_only(&self, _spec: &ToolSpec, args: &Value) -> bool {
+            args["action"] == "list"
+        }
+        fn tool_job(&mut self, _: &str, args: &Value, _: &str) -> Option<ToolJob> {
+            let args = args.clone();
+            let ui = std::thread::current().id();
+            Some(Box::new(move || {
+                Ok(json!({"args": args, "off_ui_thread": std::thread::current().id() != ui}))
+            }))
+        }
+    }
+
+    fn action(id: &str, action: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: "worlds".into(),
+            arguments: json!({ "action": action }),
+        }
+    }
+
+    #[test]
+    fn the_arguments_decide_what_needs_a_confirm_and_jobs_leave_the_ui_thread() {
+        let (t, seen) = scripted(vec![
+            ChatReply::ToolCalls {
+                text: String::new(),
+                calls: vec![action("a", "list"), action("b", "generate")],
+            },
+            ChatReply::Text("done".into()),
+        ]);
+        let mut p = ChatPanel::with_transport(t);
+        p.set_config(local());
+        let mut h = ActionHost;
+        p.send(&mut h, "go");
+        p.wait(&mut h);
+        assert_eq!(
+            p.awaiting_confirm().map(|c| c.id.as_str()),
+            Some("b"),
+            "list ran by itself, generate waits"
+        );
+        assert!(p.entries().iter().any(
+            |e| matches!(e, Entry::Tool { how: "auto", ok: true, result, .. } if result.contains("\"off_ui_thread\":true"))
+        ));
+        p.allow(&mut h);
+        p.wait(&mut h);
+        assert!(p.entries().iter().any(|e| matches!(
+            e,
+            Entry::Tool {
+                how: "allowed",
+                ok: true,
+                ..
+            }
+        )));
+        let system = seen.lock().unwrap()[0].messages[0].content.clone();
+        assert!(system.contains("- worlds (changes data): Worlds."));
+        assert!(!system.contains("second sentence"));
+    }
+
+    #[test]
+    fn cancel_leaves_no_tool_call_without_a_result() {
+        let (t, seen) = scripted(vec![
+            ChatReply::ToolCalls {
+                text: String::new(),
+                calls: vec![action("a", "generate"), action("b", "generate")],
+            },
+            ChatReply::Text("ok".into()),
+        ]);
+        let mut p = ChatPanel::with_transport(t);
+        p.set_config(local());
+        let mut h = ActionHost;
+        p.send(&mut h, "go");
+        p.wait(&mut h);
+        assert!(p.awaiting_confirm().is_some());
+        p.cancel();
+        p.send(&mut h, "never mind");
+        p.wait(&mut h);
+        let reqs = seen.lock().unwrap();
+        let messages = &reqs.last().unwrap().messages;
+        for id in ["a", "b"] {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m.tool_call_id.as_deref() == Some(id))
+                    .count(),
+                1,
+                "call {id} has exactly one result"
+            );
+        }
     }
 
     #[test]
