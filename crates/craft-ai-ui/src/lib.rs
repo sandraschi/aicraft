@@ -247,7 +247,7 @@ impl LlmSettingsPanel {
 
         // Provider selector
         ui.horizontal(|ui| {
-            ui.label("Provider:");
+            let caption = ui.label("Provider:");
             let mut next = self.provider_pick.clone();
             egui::ComboBox::from_id_salt(format!("{}_llm_provider", self.app_slug))
                 .selected_text(
@@ -262,7 +262,9 @@ impl LlmSettingsPanel {
                             .unwrap_or(*id);
                         ui.selectable_value(&mut next, (*id).to_string(), label);
                     }
-                });
+                })
+                .response
+                .labelled_by(caption.id);
             self.select_provider(next);
         });
 
@@ -272,8 +274,9 @@ impl LlmSettingsPanel {
             .unwrap_or_default();
 
         ui.horizontal(|ui| {
-            ui.label("Endpoint override:");
+            let caption = ui.label("Endpoint override:");
             ui.text_edit_singleline(&mut self.endpoint_edit)
+                .labelled_by(caption.id)
                 .on_hover_text(format!(
                     "Leave empty to use default ({})",
                     if default_ep.is_empty() {
@@ -293,8 +296,9 @@ impl LlmSettingsPanel {
         // Model field + live discovery
         let busy = self.busy_label.is_some();
         ui.horizontal(|ui| {
-            ui.label("Model:");
-            ui.text_edit_singleline(&mut self.model_edit);
+            let caption = ui.label("Model:");
+            ui.text_edit_singleline(&mut self.model_edit)
+                .labelled_by(caption.id);
             if ui
                 .add_enabled(!busy, egui::Button::new("Refresh models"))
                 .clicked()
@@ -373,9 +377,10 @@ impl LlmSettingsPanel {
             ui.horizontal(|ui| {
                 let badge = if is_set { "[set]" } else { "[not set]" };
                 let color = if is_set { accent_ok } else { muted };
-                ui.label(format!("{slot}:"));
+                let caption = ui.label(format!("{slot}:"));
                 ui.label(RichText::new(badge).color(color));
-                ui.add(egui::TextEdit::singleline(field).password(true));
+                ui.add(egui::TextEdit::singleline(field).password(true))
+                    .labelled_by(caption.id);
             });
         }
 
