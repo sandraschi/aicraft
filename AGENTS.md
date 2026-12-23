@@ -1,4 +1,4 @@
-# AICraft — Sovereign AI Ops & Model Routing Studio
+# AICraft - Sovereign AI Ops & Model Routing Studio
 
 ## Overview
 AICraft is the AI operations and model routing cockpit of the Sovereign Craft Suite. It unifies local inference weights (Ollama, vLLM, llama.cpp), cloud frontier APIs (Claude, Gemini, DeepSeek), token economics telemetry, and prompt eval regression testing into a native Rust + egui 0.37 desktop studio and compound FastMCP server.

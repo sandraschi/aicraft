@@ -212,7 +212,7 @@ pub struct ProbeReport {
 /// - Ollama: `/api/tags` (no key).
 /// - LM Studio / OpenAI / DeepSeek / Meta / OpenRouter / Custom:
 ///   OpenAI-compatible `/v1/models` (key required except LM Studio).
-/// - Anthropic: no list API — returns the curated list ONLY when a key is
+/// - Anthropic: no list API - returns the curated list ONLY when a key is
 ///   configured, else errors (never report curated names as live).
 pub fn list_models(config: &CraftAiConfig, kind: ProviderKind) -> Result<Vec<String>, AiError> {
     if matches!(kind, ProviderKind::Anthropic) {
@@ -373,7 +373,7 @@ pub struct ResidentInfo {
 }
 
 /// Ollama residents (`/api/ps`): name + VRAM each. Empty when the engine
-/// is down — callers show "provider offline", never a crash.
+/// is down - callers show "provider offline", never a crash.
 #[must_use]
 pub fn ollama_residents(config: &CraftAiConfig) -> Vec<ResidentInfo> {
     let base = default_endpoint(config, ProviderKind::Ollama);
@@ -407,7 +407,7 @@ pub fn ollama_residents(config: &CraftAiConfig) -> Vec<ResidentInfo> {
 }
 
 /// GPU VRAM via nvidia-smi: (used_mib, total_mib) for the first GPU.
-/// None when nvidia-smi is absent (weak PC, Tier B) — not an error.
+/// None when nvidia-smi is absent (weak PC, Tier B) - not an error.
 #[must_use]
 pub fn gpu_vram() -> Option<(u64, u64)> {
     let output = std::process::Command::new("nvidia-smi")

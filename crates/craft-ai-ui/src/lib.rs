@@ -114,7 +114,7 @@ impl LlmSettingsPanel {
         self.status_is_error = false;
     }
 
-    /// Switch provider cleanly — clears model and discovered cache (Rule 2: never auto-pick).
+    /// Switch provider cleanly - clears model and discovered cache (Rule 2: never auto-pick).
     pub fn select_provider(&mut self, next_provider: String) {
         if self.provider_pick != next_provider {
             self.provider_pick = next_provider;

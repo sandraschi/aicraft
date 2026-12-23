@@ -351,7 +351,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([800.0, 500.0])
             .with_title(format!(
-                "AICraft — Sovereign AI Ops & Model Routing Studio (v{})",
+                "AICraft - Sovereign AI Ops & Model Routing Studio (v{})",
                 APP_VERSION
             )),
         ..Default::default()
