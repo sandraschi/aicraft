@@ -154,7 +154,7 @@ pub fn curated_models(kind: ProviderKind) -> Vec<String> {
 }
 
 fn curl_text(args: &[&str], timeout_s: &str) -> Result<String, AiError> {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = crate::keys::curl();
     cmd.arg("-sS").arg("--max-time").arg(timeout_s);
     for a in args {
         cmd.arg(a);
@@ -172,7 +172,7 @@ fn curl_text(args: &[&str], timeout_s: &str) -> Result<String, AiError> {
 }
 
 fn curl_post_json(url: &str, headers: &[(&str, &str)], body: &str) -> Result<String, AiError> {
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = crate::keys::curl();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg("240")
@@ -251,15 +251,12 @@ pub fn list_models(config: &CraftAiConfig, kind: ProviderKind) -> Result<Vec<Str
     }
     // OpenAI-compatible /v1/models (LM Studio, clouds, custom).
     let url = format!("{}/v1/models", base.trim_end_matches('/'));
-    let mut cmd = std::process::Command::new("curl.exe");
+    let mut cmd = crate::keys::curl();
     cmd.arg("-sS").arg("--max-time").arg("15").arg(&url);
-    if let Some(key) = config.get_api_key(kind) {
-        if !key.trim().is_empty() {
-            cmd.arg("-H").arg(format!("Authorization: Bearer {key}"));
-        }
-    }
-    let output = cmd
-        .output()
+    let auth = config
+        .get_api_key(kind)
+        .map(|key| format!("Authorization: Bearer {key}"));
+    let output = crate::keys::output_with_header(cmd, auth.as_deref())
         .map_err(|e| AiError::Process(format!("cannot run curl.exe: {e}")))?;
     if !output.status.success() {
         return Err(AiError::Process(format!(

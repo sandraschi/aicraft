@@ -306,9 +306,13 @@ fn num_field(value: &Value, keys: &[&str]) -> u64 {
     0
 }
 
+fn bearer(key: &str) -> String {
+    format!("Authorization: Bearer {key}")
+}
+
 fn curl_json(url: &str, key: &str, body: &Value, max_time: &str) -> Result<String, AiError> {
     let body_str = serde_json::to_string(body)?;
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = crate::keys::curl();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg(max_time)
@@ -317,11 +321,9 @@ fn curl_json(url: &str, key: &str, body: &Value, max_time: &str) -> Result<Strin
         .arg(url)
         .arg("-H")
         .arg("Content-Type: application/json")
-        .arg("-H")
-        .arg(format!("Authorization: Bearer {key}"))
         .arg("--data-binary")
         .arg(body_str);
-    run_curl(cmd)
+    run_curl(cmd, key)
 }
 
 fn curl_file(
@@ -332,21 +334,19 @@ fn curl_file(
     file_field: &str,
     path: &Path,
 ) -> Result<String, AiError> {
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = crate::keys::curl();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg(max_time)
         .arg("-X")
         .arg("POST")
-        .arg(url)
-        .arg("-H")
-        .arg(format!("Authorization: Bearer {key}"));
+        .arg(url);
     for (name, value) in fields {
         cmd.arg("-F").arg(format!("{name}={value}"));
     }
     cmd.arg("-F")
         .arg(format!("{file_field}=@{}", path.display()));
-    run_curl(cmd)
+    run_curl(cmd, key)
 }
 
 fn curl_audio(
@@ -360,7 +360,7 @@ fn curl_audio(
         std::fs::create_dir_all(parent).map_err(|e| AiError::Process(e.to_string()))?;
     }
     let body_str = serde_json::to_string(body)?;
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = crate::keys::curl();
     cmd.arg("-sS")
         .arg("--max-time")
         .arg(max_time)
@@ -369,14 +369,11 @@ fn curl_audio(
         .arg(url)
         .arg("-H")
         .arg("Content-Type: application/json")
-        .arg("-H")
-        .arg(format!("Authorization: Bearer {key}"))
         .arg("--data-binary")
         .arg(body_str)
         .arg("--output")
         .arg(dest);
-    let output = cmd
-        .output()
+    let output = crate::keys::output_with_header(cmd, Some(&bearer(key)))
         .map_err(|e| AiError::Process(format!("cannot run curl.exe: {e}")))?;
     if !output.status.success() {
         return Err(AiError::Process(format!(
@@ -396,9 +393,8 @@ fn curl_audio(
     Ok(())
 }
 
-fn run_curl(mut cmd: Command) -> Result<String, AiError> {
-    let output = cmd
-        .output()
+fn run_curl(cmd: Command, key: &str) -> Result<String, AiError> {
+    let output = crate::keys::output_with_header(cmd, Some(&bearer(key)))
         .map_err(|e| AiError::Process(format!("cannot run curl.exe: {e}")))?;
     if !output.status.success() {
         return Err(AiError::Process(format!(

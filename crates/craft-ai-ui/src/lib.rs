@@ -29,6 +29,16 @@ pub enum LlmWorkerMsg {
         residents: Vec<ai::ResidentInfo>,
     },
     Evicted(String),
+    KeyRemoved(Result<String, String>),
+}
+
+/// Where each provider's key comes from (`None`: no key). Never the key.
+fn key_sources() -> Vec<(ProviderKind, Option<ai::KeySource>)> {
+    let cfg = CraftAiConfig::load();
+    ai::keys::KEYED
+        .into_iter()
+        .map(|k| (k, cfg.key_source(k)))
+        .collect()
 }
 
 /// Shared egui state for the fleet-standard LLM Settings & Telemetry panel.
@@ -49,6 +59,8 @@ pub struct LlmSettingsPanel {
     pub status_line: String,
     pub status_is_error: bool,
     pub busy_label: Option<String>,
+    /// Asked once per load and change, not per frame: the store can be slow.
+    key_sources: Vec<(ProviderKind, Option<ai::KeySource>)>,
     rx: Option<Receiver<LlmWorkerMsg>>,
 }
 
@@ -84,6 +96,7 @@ impl LlmSettingsPanel {
             status_line: String::new(),
             status_is_error: false,
             busy_label: None,
+            key_sources: key_sources(),
             rx: None,
         }
     }
@@ -96,6 +109,7 @@ impl LlmSettingsPanel {
             .unwrap_or_else(|| cfg.provider.clone());
         self.model_edit = cfg.model;
         self.endpoint_edit = cfg.endpoint_override;
+        self.key_sources = key_sources();
         self.status_line = "Reloaded ~/.craft/ai_config.json".to_string();
         self.status_is_error = false;
     }
@@ -155,6 +169,7 @@ impl LlmSettingsPanel {
                     self.key_meta.clear();
                     self.key_openrouter.clear();
                     self.key_custom.clear();
+                    self.key_sources = key_sources();
                     self.status_line = summary;
                     self.status_is_error = false;
                 }
@@ -176,6 +191,14 @@ impl LlmSettingsPanel {
                     self.residents = residents;
                     self.status_line = "VRAM telemetry refreshed".to_string();
                     self.status_is_error = false;
+                }
+                LlmWorkerMsg::KeyRemoved(result) => {
+                    self.key_sources = key_sources();
+                    self.status_is_error = result.is_err();
+                    self.status_line = match result {
+                        Ok(summary) => summary,
+                        Err(e) => format!("Key not removed: {e}"),
+                    };
                 }
                 LlmWorkerMsg::Evicted(summary) => {
                     self.residents.clear();
@@ -351,12 +374,23 @@ impl LlmSettingsPanel {
         ui.label(
             RichText::new("Cloud / Custom API keys (leave empty to keep stored key):").strong(),
         );
-        let key_present = |k: ProviderKind| -> bool {
-            file_cfg
-                .get_api_key(k)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-        };
+        ui.label(
+            RichText::new(
+                "Kept in the system's credential store (Windows Credential Manager, macOS Keychain, Secret Service on Linux) for all craft apps. An environment variable such as OPENAI_API_KEY is used first.",
+            )
+            .color(muted),
+        );
+        let sources = self.key_sources.clone();
+        if sources
+            .iter()
+            .any(|(_, s)| *s == Some(ai::KeySource::Config))
+        {
+            ui.colored_label(
+                accent_err,
+                "ai_config.json still holds a key as plain text, from an older version. Save selection moves it to the credential store.",
+            );
+        }
+        let mut remove = None;
         for (slot, kind, field) in [
             ("openai", ProviderKind::OpenAi, &mut self.key_openai),
             (
@@ -373,14 +407,39 @@ impl LlmSettingsPanel {
             ),
             ("custom", ProviderKind::Custom, &mut self.key_custom),
         ] {
-            let is_set = key_present(kind);
+            let source = sources
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .and_then(|(_, s)| *s);
             ui.horizontal(|ui| {
-                let badge = if is_set { "[set]" } else { "[not set]" };
-                let color = if is_set { accent_ok } else { muted };
+                let (badge, color) = match source {
+                    Some(ai::KeySource::Store) => ("[set]", accent_ok),
+                    Some(ai::KeySource::Env) => ("[set by environment]", accent_ok),
+                    Some(ai::KeySource::Config) => ("[plain text]", accent_err),
+                    None => ("[not set]", muted),
+                };
                 let caption = ui.label(format!("{slot}:"));
                 ui.label(RichText::new(badge).color(color));
                 ui.add(egui::TextEdit::singleline(field).password(true))
                     .labelled_by(caption.id);
+                let removable =
+                    matches!(source, Some(ai::KeySource::Store | ai::KeySource::Config));
+                if removable
+                    && ui
+                        .add_enabled(!busy, egui::Button::new(format!("Remove {slot} key")))
+                        .clicked()
+                {
+                    remove = Some(kind);
+                }
+            });
+        }
+        if let Some(kind) = remove {
+            self.spawn("Removing key", move || {
+                LlmWorkerMsg::KeyRemoved(
+                    CraftAiConfig::delete_api_key(kind)
+                        .map(|_| format!("Removed the {} key", ai::provider_id(kind)))
+                        .map_err(|e| e.to_string()),
+                )
             });
         }
 

@@ -15,14 +15,18 @@
 #![deny(clippy::unimplemented)]
 #![deny(clippy::todo)]
 
+use keys::KeyStore;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
 pub mod chat;
 pub mod deepseek;
+pub mod keys;
 pub mod providers;
+pub use keys::KeySource;
 pub use providers::{
     curated_models, default_endpoint, default_model, gpu_vram, list_models, ollama_residents,
     probe, provider_id, provider_label, provider_needs_key, resolve_provider, switch_ollama_model,
@@ -60,8 +64,9 @@ pub enum ProviderKind {
 /// Global settings persisted in `~/.craft/ai_config.json`.
 ///
 /// New fields are `#[serde(default)]`-tolerant: old files keep working.
-/// Environment wins over file for provider/model/endpoints (automation),
-/// keys additionally fall back per-provider (`get_api_key`).
+/// Environment wins over file for provider/model/endpoints (automation).
+/// Keys live in the system's credential store, see [`keys`]; the `*_api_key`
+/// fields hold one only until `save`, or when an older version left it there.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CraftAiConfig {
@@ -148,64 +153,170 @@ impl CraftAiConfig {
         cfg
     }
 
+    /// Writes the config file. Keys in the config go to the system's credential
+    /// store and are blank in the file. Fields other apps keep in the same file
+    /// are left as they are.
     pub fn save(&self) -> Result<(), AiError> {
         let Some(path) = Self::config_path() else {
             return Err(AiError::Config("No user home directory".to_string()));
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, json).map_err(|e| AiError::Config(e.to_string()))
+        self.save_to(&path, &keys::OsStore)
     }
 
-    pub fn get_api_key(&self, provider: ProviderKind) -> Option<String> {
-        match provider {
-            ProviderKind::Ollama | ProviderKind::LMStudio => None,
-            ProviderKind::Custom => {
-                if !self.custom_api_key.trim().is_empty() {
-                    Some(self.custom_api_key.clone())
-                } else {
-                    std::env::var("CUSTOM_API_KEY").ok()
+    fn save_to(&self, path: &Path, store: &dyn KeyStore) -> Result<(), AiError> {
+        let mut file = read_object(path)?;
+        let mut new = match serde_json::to_value(self)? {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        for kind in keys::KEYED {
+            let (Some(name), Some(key)) = (field_name(kind), self.key_field(kind)) else {
+                continue;
+            };
+            let key = keys::clean(key)?;
+            let in_file = file.get(name).and_then(Value::as_str).unwrap_or("").trim();
+            if key.is_empty() {
+                // Written by another app since we loaded: not ours to drop.
+                if !in_file.is_empty() {
+                    new.remove(name);
                 }
+                continue;
             }
-            ProviderKind::OpenAi => {
-                if !self.openai_api_key.trim().is_empty() {
-                    Some(self.openai_api_key.clone())
-                } else {
-                    std::env::var("OPENAI_API_KEY").ok()
+            match store.set(&keys::entry(kind), key) {
+                Ok(()) => {
+                    new.insert(name.to_string(), Value::from(""));
                 }
-            }
-            ProviderKind::Anthropic => {
-                if !self.anthropic_api_key.trim().is_empty() {
-                    Some(self.anthropic_api_key.clone())
-                } else {
-                    std::env::var("ANTHROPIC_API_KEY").ok()
-                }
-            }
-            ProviderKind::DeepSeek => {
-                if !self.deepseek_api_key.trim().is_empty() {
-                    Some(self.deepseek_api_key.clone())
-                } else {
-                    std::env::var("DEEPSEEK_API_KEY").ok()
-                }
-            }
-            ProviderKind::Meta => {
-                if !self.meta_api_key.trim().is_empty() {
-                    Some(self.meta_api_key.clone())
-                } else {
-                    std::env::var("META_API_KEY").ok()
-                }
-            }
-            ProviderKind::OpenRouter => {
-                if !self.openrouter_api_key.trim().is_empty() {
-                    Some(self.openrouter_api_key.clone())
-                } else {
-                    std::env::var("OPENROUTER_API_KEY").ok()
+                // No store, but the key was in the file before: leave it there
+                // so the rest can be saved. A new key never goes to the file.
+                Err(_) if in_file == key => {}
+                Err(e) => {
+                    return Err(AiError::Config(format!(
+                        "the system's credential store refused the {} key: {e}. Set {} instead.",
+                        provider_id(kind),
+                        keys::env_var(kind).unwrap_or("an environment variable")
+                    )))
                 }
             }
         }
+        file.extend(new);
+        write_file(path, &file)
     }
+
+    /// Removes a provider's key from the credential store and from the file.
+    /// True when there was one. An environment variable is not touched.
+    pub fn delete_api_key(kind: ProviderKind) -> Result<bool, AiError> {
+        let Some(path) = Self::config_path() else {
+            return Err(AiError::Config("No user home directory".to_string()));
+        };
+        Self::delete_key_from(kind, &path, &keys::OsStore)
+    }
+
+    fn delete_key_from(
+        kind: ProviderKind,
+        path: &Path,
+        store: &dyn KeyStore,
+    ) -> Result<bool, AiError> {
+        let Some(name) = field_name(kind) else {
+            return Ok(false);
+        };
+        let mut file = read_object(path)?;
+        let was_in_file = file
+            .get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|k| !k.trim().is_empty());
+        if was_in_file {
+            file.insert(name.to_string(), Value::from(""));
+            write_file(path, &file)?;
+        }
+        let was_in_store = store.delete(&keys::entry(kind)).map_err(AiError::Config)?;
+        Ok(was_in_file || was_in_store)
+    }
+
+    fn key_field(&self, kind: ProviderKind) -> Option<&str> {
+        match kind {
+            ProviderKind::Ollama | ProviderKind::LMStudio => None,
+            ProviderKind::OpenAi => Some(&self.openai_api_key),
+            ProviderKind::Anthropic => Some(&self.anthropic_api_key),
+            ProviderKind::DeepSeek => Some(&self.deepseek_api_key),
+            ProviderKind::Meta => Some(&self.meta_api_key),
+            ProviderKind::OpenRouter => Some(&self.openrouter_api_key),
+            ProviderKind::Custom => Some(&self.custom_api_key),
+        }
+    }
+
+    /// The key for a provider: config, then environment, then credential store.
+    pub fn get_api_key(&self, provider: ProviderKind) -> Option<String> {
+        self.find_key(provider, &keys::OsStore).map(|(k, _)| k)
+    }
+
+    /// Where the key comes from, for a settings page. `None`: no key.
+    pub fn key_source(&self, provider: ProviderKind) -> Option<KeySource> {
+        self.find_key(provider, &keys::OsStore).map(|(_, s)| s)
+    }
+
+    fn find_key(&self, kind: ProviderKind, store: &dyn KeyStore) -> Option<(String, KeySource)> {
+        let filled = |k: &str| {
+            let k = k.trim();
+            (!k.is_empty()).then(|| k.to_string())
+        };
+        if let Some(k) = filled(self.key_field(kind)?) {
+            return Some((k, KeySource::Config));
+        }
+        let env = keys::env_var(kind).and_then(|v| std::env::var(v).ok());
+        if let Some(k) = env.as_deref().and_then(filled) {
+            return Some((k, KeySource::Env));
+        }
+        let stored = store.get(&keys::entry(kind)).ok().flatten()?;
+        filled(&stored).map(|k| (k, KeySource::Store))
+    }
+}
+
+/// The config file's name for a provider's key.
+fn field_name(kind: ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Ollama | ProviderKind::LMStudio => None,
+        ProviderKind::OpenAi => Some("openai_api_key"),
+        ProviderKind::Anthropic => Some("anthropic_api_key"),
+        ProviderKind::DeepSeek => Some("deepseek_api_key"),
+        ProviderKind::Meta => Some("meta_api_key"),
+        ProviderKind::OpenRouter => Some("openrouter_api_key"),
+        ProviderKind::Custom => Some("custom_api_key"),
+    }
+}
+
+/// The file as it is, or empty when there is none. A damaged file is an error:
+/// saving over it would lose what other apps keep there.
+fn read_object(path: &Path) -> Result<serde_json::Map<String, Value>, AiError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(AiError::Config(format!("{}: {e}", path.display()))),
+    };
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    serde_json::from_str(text).map_err(|e| {
+        AiError::Config(format!(
+            "{} is damaged ({e}); fix or delete it, nothing was saved",
+            path.display()
+        ))
+    })
+}
+
+/// Through a temporary file, so a crash never leaves half a config.
+fn write_file(path: &Path, file: &serde_json::Map<String, Value>) -> Result<(), AiError> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(file)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, json)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            AiError::Config(format!("{}: {e}", path.display()))
+        })
 }
 
 /// Token usage tracking telemetry.
@@ -372,12 +483,10 @@ impl CraftAiClient {
         };
 
         // Execute via process spawn (curl.exe) without adding heavy HTTP dependencies
-        let mut cmd = std::process::Command::new("curl.exe");
+        let mut cmd = keys::curl();
         cmd.arg("-s").arg("-X").arg("POST").arg(&url);
         cmd.arg("-H").arg("Content-Type: application/json");
-        if let Some((h_name, h_val)) = auth_header {
-            cmd.arg("-H").arg(format!("{h_name}: {h_val}"));
-        }
+        let auth = auth_header.map(|(name, value)| format!("{name}: {value}"));
         if p_kind == ProviderKind::Anthropic {
             cmd.arg("-H").arg("anthropic-version: 2023-06-01");
         }
@@ -385,7 +494,7 @@ impl CraftAiClient {
         let body_str = serde_json::to_string(&payload)?;
         cmd.arg("-d").arg(&body_str);
 
-        let output = match cmd.output() {
+        let output = match keys::output_with_header(cmd, auth.as_deref()) {
             Ok(out) => out,
             Err(_) => {
                 // Return synthetic sovereign agentic response if engine offline
@@ -459,5 +568,128 @@ impl CraftAiClient {
 
     pub fn get_metrics(&self) -> TokenMetrics {
         self.metrics.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::keys::tests::MemStore;
+
+    fn file(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("craft-ai-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ai_config.json");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn save_moves_keys_to_the_store_and_keeps_other_apps_fields() {
+        let path = file(
+            "move",
+            r#"{"openai_api_key":"sk-old","gemini_key":"theirs","tools_enabled":true}"#,
+        );
+        let store = MemStore::default();
+        let mut cfg: CraftAiConfig =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        cfg.anthropic_api_key = " sk-ant-new ".into();
+        cfg.save_to(&path, &store).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sk-old") && !text.contains("sk-ant-new"));
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["gemini_key"], "theirs");
+        assert_eq!(v["tools_enabled"], true);
+
+        let reloaded: CraftAiConfig = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            reloaded.find_key(ProviderKind::Anthropic, &store),
+            Some(("sk-ant-new".into(), KeySource::Store))
+        );
+        assert!(CraftAiConfig::delete_key_from(ProviderKind::OpenAi, &path, &store).unwrap());
+        assert_eq!(reloaded.find_key(ProviderKind::OpenAi, &store), None);
+    }
+
+    #[test]
+    fn without_a_store_a_new_key_is_refused_and_an_old_one_stays() {
+        let path = file("nostore", r#"{"openai_api_key":"sk-old"}"#);
+        // Unit tests get a store that refuses to write.
+        let mut cfg = CraftAiConfig {
+            openai_api_key: "sk-old".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        cfg.save_to(&path, &keys::OsStore).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(before.contains("sk-old") && before.contains("\"m\""));
+
+        cfg.meta_api_key = "sk-SECRET".into();
+        let err = cfg.save_to(&path, &keys::OsStore).unwrap_err().to_string();
+        assert!(err.contains("META_API_KEY") && !err.contains("SECRET"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_overwritten() {
+        let path = file("damaged", "{ not json");
+        assert!(CraftAiConfig::default()
+            .save_to(&path, &MemStore::default())
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    /// The key reaches the server although it is not a curl argument.
+    #[test]
+    fn listing_models_sends_the_key_through_stdin() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                if n == 0 {
+                    break;
+                }
+            }
+            let body = r#"{"data":[{"id":"m1"}]}"#;
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let cfg = CraftAiConfig {
+            custom_endpoint: format!("http://{addr}"),
+            custom_api_key: "sk-test".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            providers::list_models(&cfg, ProviderKind::Custom).unwrap(),
+            ["m1"]
+        );
+        assert!(server
+            .join()
+            .unwrap()
+            .contains("Authorization: Bearer sk-test"));
+    }
+
+    /// Touches the real credential store, with an entry of its own.
+    /// Run on purpose: `cargo test -p craft-ai-core -- --ignored`.
+    #[test]
+    #[ignore = "touches the real credential store"]
+    fn real_store_round_trip() {
+        let e = keyring::Entry::new(keys::SERVICE, "selftest-api-key").unwrap();
+        e.set_password("selftest-value").unwrap();
+        assert_eq!(e.get_password().unwrap(), "selftest-value");
+        e.delete_credential().unwrap();
+        assert!(matches!(e.get_password(), Err(keyring::Error::NoEntry)));
     }
 }
