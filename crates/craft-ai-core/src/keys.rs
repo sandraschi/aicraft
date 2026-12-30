@@ -119,7 +119,7 @@ pub(crate) fn clean(key: &str) -> Result<&str, AiError> {
 }
 
 pub(crate) fn curl() -> Command {
-    Command::new(if cfg!(windows) { "curl.exe" } else { "curl" })
+    crate::process::quiet_command(if cfg!(windows) { "curl.exe" } else { "curl" })
 }
 
 /// Runs curl with one secret header. curl reads it from its standard input, so

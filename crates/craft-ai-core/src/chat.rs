@@ -624,7 +624,7 @@ pub fn chat(
         .map_err(|e| AiError::Process(format!("header file: {e}")))?;
 
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut child = std::process::Command::new(curl)
+    let mut child = crate::process::quiet_command(curl)
         .args(curl_args(&url, &body_file, &header_file, 180))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

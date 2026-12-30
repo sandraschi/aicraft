@@ -410,7 +410,7 @@ pub fn ollama_residents(config: &CraftAiConfig) -> Vec<ResidentInfo> {
 /// None when nvidia-smi is absent (weak PC, Tier B) - not an error.
 #[must_use]
 pub fn gpu_vram() -> Option<(u64, u64)> {
-    let output = std::process::Command::new("nvidia-smi")
+    let output = crate::process::quiet_command("nvidia-smi")
         .arg("--query-gpu=memory.used,memory.total")
         .arg("--format=csv,noheader,nounits")
         .output()

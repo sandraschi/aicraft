@@ -25,6 +25,7 @@ use thiserror::Error;
 pub mod chat;
 pub mod deepseek;
 pub mod keys;
+pub mod process;
 pub mod providers;
 pub use keys::KeySource;
 pub use providers::{

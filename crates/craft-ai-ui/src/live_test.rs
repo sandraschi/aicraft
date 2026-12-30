@@ -265,7 +265,7 @@ pub fn complete_live(
 
     let started = Instant::now();
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let output = std::process::Command::new(curl_bin)
+    let output = craft_ai_core::process::quiet_command(curl_bin)
         .arg("-sS")
         .arg("--connect-timeout")
         .arg("5")
